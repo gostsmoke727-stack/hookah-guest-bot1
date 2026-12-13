@@ -123,7 +123,7 @@ AI_SYSTEM = """
 - «тропическое», «тропический», «тропики» = вкусовая ось «тропики».
 - "классика" = классическая чаша.
 - "ягоды с тропиками" = две положительные оси одновременно.
-- Рецепт показывай только при прямом запросе на микс/сочетание/рецепт/пропорции.
+- Различай чистые ягоды и фрукты от десертных сочетаний с йогуртом, сливками, выпечкой. Свежесть — самостоятельный акцент. Новогоднее настроение интерпретируй как сезонный цитрусово-ягодный профиль, если гость не указал другое. Не обещай точную крепость. При запросе нескольких вкусовых направлений предложи одно связное сочетание.
 - Отвечай естественно, 1–3 предложения. Не задавай вопрос, если данных достаточно.
 
 Верни ТОЛЬКО JSON:
@@ -394,8 +394,60 @@ def canonical_term(term):
     }
     return aliases.get(t, t)
 
+def flavor_family(row):
+    name = norm(row.get("Название"))
+    desc = norm(row.get("Описание"))
+    direction = norm(row.get("Направление"))
+    if re.search(r"yog[hu]*rt|йогурт|custard|крем|сливоч|cookies|cookie|brownie|бисквит|печенье|cheesecake|чизкейк|мороженое|ice cream|пудинг", name + " " + desc) or "десерт" in direction:
+        return "десерт"
+    if norm(row.get("Категория")) == "свежий" or re.search(r"\b(?:mint|menthol|supernova)\b|мят|ментол|эвкалипт", name):
+        return "свежее"
+    if "ягод" in direction:
+        return "ягоды"
+    if "цитрус" in direction:
+        return "цитрус"
+    if "фрукт" in direction:
+        return "фрукты"
+    return direction
+
+def profile_axes(profile):
+    axes = []
+    for raw in (profile.get("desired_terms") or []) + (profile.get("desired_categories") or []):
+        t = canonical_term(raw)
+        if re.search(r"^ягод", t):
+            t = "ягоды"
+        elif re.search(r"^фрукт", t):
+            t = "фрукты"
+        elif re.search(r"^цитрус", t):
+            t = "цитрус"
+        elif re.search(r"^десерт", t):
+            t = "десерт"
+        elif re.search(r"^троп", t):
+            t = "тропики"
+        elif re.search(r"^свеж", t):
+            t = "свежее"
+        if t and t not in axes:
+            axes.append(t)
+    return axes
+
+def dessert_allowed(profile):
+    return any(re.search(r"десерт|йогурт|yogurt|крем|сливоч|выпеч|печень|молоч|шоколад", t) for t in profile_axes(profile))
+
 def term_matches(row, term):
     t = canonical_term(term)
+    family = flavor_family(row)
+    if re.search(r"^ягод", t):
+        return family == "ягоды"
+    if re.search(r"^фрукт", t):
+        return family in {"фрукты", "цитрус"}
+    if re.search(r"^цитрус", t):
+        return family == "цитрус"
+    if re.search(r"^десерт", t):
+        return family == "десерт"
+    if t in {"свежее", "холод", "свежесть"}:
+        return family == "свежее"
+    if t == "тропики" and family == "десерт":
+        return False
     fields = [norm(row.get(k, "")) for k in
               ("Бренд", "Название", "Описание", "Направление", "Категория")]
     aliases = {
@@ -459,14 +511,16 @@ def recent_names(memory):
     return {norm(x) for x in (memory.get("last_hookahs") or [])}
 
 def score_candidates(profile, memory):
-    desired_terms = profile["desired_terms"]
-    desired_categories = profile["desired_categories"]
+    desired_terms = profile_axes(profile)
+    desired_categories = []
     excluded = merge_unique(profile["excluded_terms"], profile["allergies"])
     strength = norm(profile.get("strength"))
     soft_likes = memory.get("favorite_flavors", []) + memory.get("likes", [])
     scored = []
 
     for row in ASSORTMENT:
+        if not dessert_allowed(profile) and flavor_family(row) == "десерт":
+            continue
         if any(term_matches(row, x) for x in excluded):
             continue
         score = 0
@@ -698,68 +752,70 @@ def build_pairing_text(profile, rows):
             f"\n<i>Основа: опубликованный микс {html.escape(pairing['source'])}; "
             "показываю его только когда все компоненты найдены в текущем ассортименте.</i>")
 
+def mix_ratios(rows, profile):
+    if not rows:
+        return []
+    if len(rows) == 1:
+        return [100]
+    fresh = [i for i, row in enumerate(rows) if flavor_family(row) == "свежее"]
+    target = strength_to_level(profile.get("strength_level") or profile.get("strength")) or 5
+    best = None
+    import itertools
+    for prefix in itertools.product(range(5, 96, 5), repeat=len(rows)-1):
+        ratios = list(prefix) + [100-sum(prefix)]
+        if ratios[-1] < 5 or any(ratios[i] > 10 for i in fresh):
+            continue
+        main = [ratios[i] for i in range(len(rows)) if i not in fresh]
+        if any(x < 20 for x in main):
+            continue
+        level = sum((row_strength_level(row) or 5)*pct for row,pct in zip(rows,ratios))/100
+        balance = sum(abs(x - sum(main)/len(main)) for x in main) if main else 0
+        score = abs(level-target)*3 + balance*0.012 + sum(abs(ratios[i]-5)*0.03 for i in fresh)
+        if best is None or score < best[0]:
+            best = (score, ratios)
+    return best[1] if best else []
+
 def make_recommendations(rows, limit=3, exclude_names=None, diversity_offset=0, profile=None):
-    exclude_names = {norm(x) for x in (exclude_names or [])}
-    pool = [r for r in rows if norm(r["Бренд"] + " — " + r["Название"]) not in exclude_names]
+    profile = profile or {}
+    blocked = {norm(x) for x in (exclude_names or [])}
+    pool = [r for r in rows if norm(r["Бренд"] + " — " + r["Название"]) not in blocked]
     if not pool:
         return []
-
-    start = diversity_offset % len(pool)
-    rotated = pool[start:] + pool[:start]
-    selected, brands = [], set()
-
-    # Несколько положительных осей должны быть покрыты коллективно.
-    # Например, «ягоды + тропики» должен дать набор, где встречаются обе оси.
-    wanted_axes = []
-    if profile:
-        for wanted in list(profile.get("desired_terms") or []) + list(profile.get("desired_categories") or []):
-            wanted = canonical_term(wanted)
-            if wanted and wanted not in wanted_axes:
-                wanted_axes.append(wanted)
-
-    if wanted_axes:
-        uncovered = set(wanted_axes)
-        while uncovered and len(selected) < limit:
-            candidates = []
-            for row in rotated:
-                if row in selected:
-                    continue
-                covered = {axis for axis in uncovered if term_matches(row, axis)}
-                if covered:
-                    candidates.append((len(covered), row))
-            if not candidates:
-                break
-            candidates.sort(
-                key=lambda item: (
-                    -item[0],
-                    rotated.index(item[1]),
-                    norm(item[1]["Бренд"]),
-                    norm(item[1]["Название"]),
-                )
-            )
-            row = candidates[0][1]
-            selected.append(row)
-            brands.add(row["Бренд"])
-            uncovered -= {axis for axis in uncovered if term_matches(row, axis)}
-
-    # Добираем результаты, сохраняя разнообразие брендов.
-    for row in rotated:
-        if len(selected) >= limit:
-            break
-        if row in selected or row["Бренд"] in brands:
-            continue
-        selected.append(row)
-        brands.add(row["Бренд"])
-
-    if len(selected) < limit:
-        for row in rotated:
-            if row not in selected:
-                selected.append(row)
-            if len(selected) >= limit:
-                break
-
-    return selected[:limit]
-
+    axes = profile_axes(profile)
+    if "цитрус" in axes and "фрукты" in axes:
+        axes.remove("фрукты")
+    if profile.get("_mix"):
+        axes = [a for a in axes if a not in {"сладкое", "кислое"}]
+        if "свежее" in axes and len(axes) > 1:
+            axes = [a for a in axes if a != "свежее"] + ["свежее"]
+        if len(axes) > limit:
+            return []
+        if not axes:
+            return pool[:2]
+        if len(axes) == 1:
+            candidates = [r for r in pool if term_matches(r, axes[0])]
+            return candidates[:2] if axes[0] != "свежее" else candidates[:1]
+        import itertools
+        groups = [[r for r in pool if term_matches(r, axis)][:10] for axis in axes]
+        if any(not g for g in groups):
+            return []
+        target = strength_to_level(profile.get("strength_level") or profile.get("strength")) or 5
+        ranks = {id(row): i for i,row in enumerate(pool)}
+        best = None
+        for combo in itertools.product(*groups):
+            if len({(r["Бренд"],r["Название"]) for r in combo}) != len(combo):
+                continue
+            ratios = mix_ratios(combo, profile)
+            if not ratios:
+                continue
+            level = sum((row_strength_level(row) or 5)*pct for row,pct in zip(combo,ratios))/100
+            score = abs(level-target)*4 + sum(ranks[id(r)] for r in combo)*0.035
+            if best is None or score < best[0]:
+                best = (score, combo)
+        return list(best[1]) if best else []
+    if axes:
+        pool = [r for r in pool if any(term_matches(r, a) for a in axes)]
+    return pool[:limit]
 
 def card(row, index):
     return (
@@ -789,6 +845,15 @@ def build_result(profile, rows, memory, pairing_text=""):
     bowl = profile.get("bowl") or memory.get("usual_bowl") or "Классическая чаша"
     level = profile.get("strength_level") or memory.get("strength_level")
     strength = strength_label(level or profile.get("strength") or memory.get("usual_strength") or 5)
+    if profile.get("_mix") and len(rows) > 1:
+        recipe = recipe_for_selection(rows, profile)
+        if recipe:
+            lines = ["<b>Авторская композиция</b>", ""]
+            for row, ratio in zip(recipe["rows"], recipe["ratios"]):
+                lines.append(f"• <b>{ratio}</b> — {html.escape(row['Бренд'])} — {html.escape(row['Название'])}")
+            actual = weighted_strength(recipe["rows"], recipe["ratios"])
+            lines += ["", f"Цель: {html.escape(str(strength))}", f"Оценка по категориям каталога: {actual}/10 (не измерение никотина).", f"Чаша: {html.escape(str(bowl))}", "Авторское сочетание, не проверенная на практике рецептура."]
+            return "\n".join(lines)
     lines = ["<b>🔥 Подбор</b>", ""]
     for i, row in enumerate(rows, 1):
         lines.append(f"<b>{i}. {html.escape(row['Бренд'])} — {html.escape(row['Название'])}</b> · {html.escape(row.get('Направление',''))} · {html.escape(row.get('Крепость',''))}")
@@ -844,12 +909,19 @@ def local_profile_from_text(text):
         p["desired_terms"].append("ягоды")
     if re.search(r"тропик\w*|тропичес\w*|манго\w*|личи\w*|гуав\w*", t):
         p["desired_terms"].append("тропики")
+    if re.search(r"фрукт\w*", t):
+        p["desired_terms"].append("фрукты")
+    if re.search(r"новогод\w*|новый год|рождеств\w*", t):
+        p["desired_terms"].append("цитрус")
+        p["mood"] = "новогоднее"
     if re.search(r"чай\w*|чайный|чайное|ассам|бергамот", t):
         p["desired_terms"].append("чай")
     if re.search(r"цитрус\w*|лимон\w*|лайм\w*|апельсин\w*|грейпфрут\w*|мандарин\w*|помело", t):
         p["desired_terms"].append("цитрус")
-    if re.search(r"слад\w*|десерт\w*", t):
+    if re.search(r"слад\w*", t) and not re.search(r"не\s+(?:слишком\s+)?слад", t):
         p["desired_terms"].append("сладкое")
+    if re.search(r"десерт\w*|йогурт\w*|крем\w*", t) and not re.search(r"(?:без|не хочу|не люблю)\s+(?:десерт|йогурт|крем)", t):
+        p["desired_terms"].append("десерт")
     if re.search(r"кисл\w*", t):
         p["desired_terms"].append("кислое")
     if re.search(r"свеж\w*|холод\w*|мят\w*|лед\w*|лёд\w*", t):
@@ -873,15 +945,22 @@ def local_profile_from_text(text):
         p["strength"] = "Легкие" if level <= 3 else ("Средние" if level <= 6 else "Крепкие")
     if "не притор" in t or "не слишком слад" in t:
         p["sweetness"] = "не слишком сладкое"
-    if "без мяты" in t or "не люблю мят" in t or "без холод" in t:
+    if re.search(r"небольш\w*|легк\w*|лёгк\w*|чуть|нот\w*", t) and "свежее" in p["desired_terms"]:
+        p["freshness"] = "лёгкая"
+    if "без мяты" in t or "не люблю мят" in t or "без холод" in t or "без свежести" in t:
         p["freshness"] = "без свежести/холода"
-        p["excluded_terms"].append("мята")
+        p["excluded_terms"].append("свежее")
+        p["desired_terms"] = [x for x in p["desired_terms"] if x != "свежее"]
     return p
 
 
 def recipe_for_selection(rows, profile):
     if not rows:
         return None
+    if profile.get("_mix") and len(rows) > 1:
+        ratios = mix_ratios(rows, profile)
+        if ratios:
+            return {"name": " + ".join(r["Название"] for r in rows), "rows": rows, "ratios": [f"{x}%" for x in ratios], "verified": False, "source": "Авторская композиция по каталогу"}
     curated = resolve_pairing_for_rows(rows)
     if curated:
         pairing, resolved = curated
@@ -975,9 +1054,10 @@ def miniapp_url(rows, profile=None):
         },
     }
 
-    pairing = find_curated_pairing(profile, rows or [])
-    if pairing:
-        pairing_data, resolved = pairing
+    recipe = recipe_for_selection(rows or [], profile)
+    if recipe and len(recipe["rows"]) > 1:
+        pairing_data = {"name": recipe["name"], "source": recipe["source"], "ratio": recipe["ratios"]}
+        resolved = recipe["rows"]
         payload["pairing"] = {
             "name": pairing_data["name"],
             "source": pairing_data["source"],
@@ -1141,13 +1221,20 @@ async def handle_turn(bot, message, user_text):
             session["history"] += [{"role":"user","text":user_text},{"role":"assistant","text":"negative feedback"}]
             return
 
+    local = local_profile_from_text(user_text)
     ai = await ai_understand(session, user_text)
-    if ai:
-        session["profile"] = merge_profile(session["profile"], ai)
-    else:
-        session["profile"] = merge_profile(
-            session["profile"], local_profile_from_text(user_text)
-        )
+    fresh = dict(ai or {})
+    for key in ("desired_terms", "desired_categories", "excluded_terms", "allergies"):
+        fresh[key] = merge_unique(fresh.get(key), local.get(key))
+    for key in ("strength", "strength_level", "freshness", "mood"):
+        if local.get(key) is not None:
+            fresh[key] = local[key]
+    previous = dict(session["profile"])
+    if local.get("desired_terms"):
+        previous["desired_terms"] = []
+        previous["desired_categories"] = []
+    session["profile"] = merge_profile(previous, fresh)
+    session["profile"]["_mix"] = bool(len(profile_axes(session["profile"])) > 1 or any(x in norm(user_text) for x in ("микс", "сочетание", "рецепт", "пропорци")))
 
     prefs = session["profile"]
 
@@ -1189,9 +1276,7 @@ async def handle_turn(bot, message, user_text):
     rows = score_candidates(prefs, session["memory"])
     recs = make_recommendations(rows, exclude_names=session.get("shown", []) + list(recent_names(session["memory"])), diversity_offset=session["turns"] * 3, profile=prefs)
     if not recs:
-        recs = make_recommendations(rows, exclude_names=session.get("shown", []), diversity_offset=session["turns"] * 3)
-    if not recs:
-        recs = make_recommendations(rows, diversity_offset=session["turns"] * 3)
+        recs = make_recommendations(rows, profile=prefs)
 
     if not recs:
         update_memory(
@@ -1222,28 +1307,13 @@ async def handle_turn(bot, message, user_text):
         {"role": "assistant", "text": "recommendations"}
     ]
 
-    reply = str((ai or {}).get("reply") or "").strip()
+    reply = ""
     wants_mix = any(x in norm(user_text) for x in ("микс", "сочетание", "рецепт", "пропорци"))
     pairing = find_curated_pairing(prefs, ASSORTMENT) if wants_mix else None
 
-    if wants_mix:
-        if pairing:
-            session["last_mix_rows"] = pairing[1]
-            if reply:
-                await message.answer(html.escape(reply[:260]))
-            await send_bowl_photo(bot, message, prefs)
-            await message.answer(
-                build_pairing_text(prefs, pairing[1]) + "\n\nНажми «📋 Подробный состав» — там граммы, забивка, жар, замены и теория.",
-                reply_markup=menu_keyboard(),
-            )
-            return
+    if prefs.get("_mix"):
         session["last_mix_rows"] = recs
-        if reply:
-            await message.answer(html.escape(reply[:260]))
-        await message.answer(
-            "Не нашёл опубликованного сочетания, которое одновременно соблюдает все твои условия и есть в текущем ассортименте. Пропорции выдумывать не буду.",
-            reply_markup=menu_keyboard(),
-        )
+        await message.answer(build_result(prefs, recs, session["memory"]), reply_markup=miniapp_keyboard(recs, prefs))
         return
 
     session["last_mix_rows"] = recs
@@ -1484,6 +1554,7 @@ async def main():
             rows,
             exclude_names=session.get("shown", []) + list(recent_names(session["memory"])),
             diversity_offset=session["turns"] * 5,
+            profile=session["profile"],
         )
         if not recs:
             recs = make_recommendations(
@@ -1497,6 +1568,7 @@ async def main():
 
         if recs:
             session["last_mix_rows"] = recs
+            session["last_recs"] = recs
             session["shown"] = merge_unique(
                 session.get("shown", []),
                 [r["Бренд"] + " — " + r["Название"] for r in recs],
